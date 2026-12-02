@@ -400,10 +400,10 @@ func (c *controlConn) registerEvents(conn *Conn) error {
 		return nil
 	}
 
-	framer, err := conn.exec(context.Background(),
+	framer, err := conn.execInternal(context.Background(),
 		&writeRegisterFrame{
 			events: events,
-		}, nil)
+		}, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -538,7 +538,7 @@ func (c *controlConn) writeFrame(w frameBuilder) (frame, error) {
 		return nil, errNoControl
 	}
 
-	framer, err := ch.conn.exec(context.Background(), w, nil)
+	framer, err := ch.conn.execInternal(context.Background(), w, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -591,7 +591,11 @@ func (c *controlConn) query(statement string, values ...interface{}) (iter *Iter
 				NewLogFieldString("statement", statement), NewLogFieldError("err", iter.err))
 		}
 
-		qry.metrics.attempt(0)
+		// Record each attempt so the retry policy sees an increasing attempt count and
+		// eventually stops retrying. getNextAttempt() is called to keep attemptsStarted
+		// in sync with attemptsCompleted, as queryMetrics assumes started >= completed.
+		qry.metrics.getNextAttempt()
+		qry.metrics.recordAttempt(0)
 		qry.hostMetricsManager.attempt(0, c.getConn().host)
 		if iter.err == nil || !c.retry.Attempt(qry) {
 			break

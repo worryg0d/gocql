@@ -37,7 +37,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/apache/cassandra-gocql-driver/v2/internal/lru"
@@ -309,7 +308,7 @@ func (c *Conn) init(ctx context.Context, dialedHost *DialedHost) error {
 	}
 
 	c.r.SetTimeout(c.cfg.ConnectTimeout)
-	if err := startup.setupConn(ctx); err != nil {
+	if err := startup.setupConn(ctx, dialedHost); err != nil {
 		return err
 	}
 
@@ -317,7 +316,7 @@ func (c *Conn) init(ctx context.Context, dialedHost *DialedHost) error {
 	c.requestTimeout = c.cfg.Timeout
 
 	// dont coalesce startup frames
-	if c.session.cfg.WriteCoalesceWaitTime > 0 && !c.cfg.disableCoalesce && !dialedHost.DisableCoalesce {
+	if c.session.cfg.WriteCoalesceWaitTime > 0 && !c.cfg.disableCoalesce && !dialedHost.DisableCoalesce && c.cfg.ProtoVersion < protoVersion5 {
 		c.w = newWriteCoalescer(dialedHost.Conn, c.writeTimeout, c.session.cfg.WriteCoalesceWaitTime, ctx.Done())
 	}
 
@@ -336,7 +335,7 @@ type startupCoordinator struct {
 	frameTicker chan struct{}
 }
 
-func (s *startupCoordinator) setupConn(ctx context.Context) error {
+func (s *startupCoordinator) setupConn(ctx context.Context, host *DialedHost) error {
 	var cancel context.CancelFunc
 	if s.conn.requestTimeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, s.conn.requestTimeout)
@@ -345,19 +344,10 @@ func (s *startupCoordinator) setupConn(ctx context.Context) error {
 	}
 	defer cancel()
 
-	// Only for proto v5+.
-	// Indicates if STARTUP has been completed.
-	// github.com/apache/cassandra/blob/trunk/doc/native_protocol_v5.spec
-	// 2.3.1 Initial Handshake
-	// 	In order to support both v5 and earlier formats, the v5 framing format is not
-	//  applied to message exchanges before an initial handshake is completed.
-	startupCompleted := &atomic.Bool{}
-	startupCompleted.Store(false)
-
 	startupErr := make(chan error)
 	go func() {
 		for range s.frameTicker {
-			err := s.conn.recv(ctx, startupCompleted.Load())
+			err := s.conn.recv(ctx)
 			if err != nil {
 				select {
 				case startupErr <- err:
@@ -371,7 +361,7 @@ func (s *startupCoordinator) setupConn(ctx context.Context) error {
 
 	go func() {
 		defer close(s.frameTicker)
-		err := s.options(ctx, startupCompleted)
+		err := s.options(ctx, host)
 		select {
 		case startupErr <- err:
 		case <-ctx.Done():
@@ -429,14 +419,14 @@ func (s *startupCoordinator) checkProtocolRelatedError(err error) bool {
 	}
 }
 
-func (s *startupCoordinator) write(ctx context.Context, frame frameBuilder, startupCompleted *atomic.Bool) (frame, error) {
+func (s *startupCoordinator) write(ctx context.Context, frame frameBuilder) (frame, error) {
 	select {
 	case s.frameTicker <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 
-	framer, err := s.conn.execInternal(ctx, frame, nil, startupCompleted.Load())
+	framer, err := s.conn.execInternal(ctx, frame, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -444,15 +434,15 @@ func (s *startupCoordinator) write(ctx context.Context, frame frameBuilder, star
 	return framer.parseFrame()
 }
 
-func (s *startupCoordinator) options(ctx context.Context, startupCompleted *atomic.Bool) error {
-	frame, err := s.write(ctx, &writeOptionsFrame{}, startupCompleted)
+func (s *startupCoordinator) options(ctx context.Context, host *DialedHost) error {
+	frame, err := s.write(ctx, &writeOptionsFrame{})
 	if err != nil {
 		return err
 	}
 
 	switch frame := frame.(type) {
 	case *supportedFrame:
-		return s.startup(ctx, frame.supported, startupCompleted)
+		return s.startup(ctx, frame.supported, host)
 	case error:
 		return frame
 	default:
@@ -460,7 +450,7 @@ func (s *startupCoordinator) options(ctx context.Context, startupCompleted *atom
 	}
 }
 
-func (s *startupCoordinator) startup(ctx context.Context, supported map[string][]string, startupCompleted *atomic.Bool) error {
+func (s *startupCoordinator) startup(ctx context.Context, supported map[string][]string, host *DialedHost) error {
 	m := map[string]string{
 		"CQL_VERSION":    s.conn.cfg.CQLVersion,
 		"DRIVER_NAME":    driverName,
@@ -482,7 +472,7 @@ func (s *startupCoordinator) startup(ctx context.Context, supported map[string][
 		}
 	}
 
-	frame, err := s.write(ctx, &writeStartupFrame{opts: m}, startupCompleted)
+	frame, err := s.write(ctx, &writeStartupFrame{opts: m})
 	if err != nil {
 		return err
 	}
@@ -491,19 +481,19 @@ func (s *startupCoordinator) startup(ctx context.Context, supported map[string][
 	case error:
 		return v
 	case *readyFrame:
-		// Startup is successfully completed, so we could use Native Protocol 5
-		startupCompleted.Store(true)
+		// If proto version is 5+ and startup is successfully completed, we should switch to segments
+		s.conn.maybeSwitchToSegments(host)
 		return nil
 	case *authenticateFrame:
-		// Startup is successfully completed, so we could use Native Protocol 5
-		startupCompleted.Store(true)
-		return s.authenticateHandshake(ctx, v, startupCompleted)
+		// If proto version is 5+ and startup is successfully completed, we should switch to segments
+		s.conn.maybeSwitchToSegments(host)
+		return s.authenticateHandshake(ctx, v)
 	default:
 		return NewErrProtocol("Unknown type of response to startup frame: %s", v)
 	}
 }
 
-func (s *startupCoordinator) authenticateHandshake(ctx context.Context, authFrame *authenticateFrame, startupCompleted *atomic.Bool) error {
+func (s *startupCoordinator) authenticateHandshake(ctx context.Context, authFrame *authenticateFrame) error {
 	if s.conn.auth == nil {
 		return fmt.Errorf("authentication required (using %q)", authFrame.class)
 	}
@@ -515,7 +505,7 @@ func (s *startupCoordinator) authenticateHandshake(ctx context.Context, authFram
 
 	req := &writeAuthResponseFrame{data: resp}
 	for {
-		frame, err := s.write(ctx, req, startupCompleted)
+		frame, err := s.write(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -604,7 +594,7 @@ func (c *Conn) Close() {
 func (c *Conn) serve(ctx context.Context) {
 	var err error
 	for err == nil {
-		err = c.recv(ctx, true)
+		err = c.recv(ctx)
 	}
 
 	c.closeWithError(err)
@@ -650,7 +640,7 @@ func (c *Conn) heartBeat(ctx context.Context) {
 		case <-timer.C:
 		}
 
-		framer, err := c.exec(context.Background(), &writeOptionsFrame{}, nil)
+		framer, err := c.execInternal(context.Background(), &writeOptionsFrame{}, nil, nil)
 		if err != nil {
 			failures++
 			continue
@@ -676,19 +666,8 @@ func (c *Conn) heartBeat(ctx context.Context) {
 	}
 }
 
-func (c *Conn) recv(ctx context.Context, startupCompleted bool) error {
-	// If startup is completed and native proto 5+ is set up then we should
-	// unwrap payload from compressed/uncompressed frame
-	if startupCompleted && c.version > protoVersion4 {
-		return c.recvSegment(ctx)
-	}
-
-	return c.processFrame(ctx, c.r)
-}
-
-func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
+func (c *Conn) recv(ctx context.Context) error {
 	// not safe for concurrent reads
-
 	// read a full header, ignore timeouts, as this is being ran in a loop
 	// TODO: TCP level deadlines? or just query level deadlines?
 	readTimeout := c.r.GetTimeout()
@@ -698,7 +677,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 
 	headStartTime := time.Now()
 	// were just reading headers over and over and copy bodies
-	head, err := readHeader(r, c.headerBuf[:])
+	head, err := readHeader(c.r, c.headerBuf[:])
 	headEndTime := time.Now()
 	if err != nil {
 		return err
@@ -727,7 +706,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	} else if head.stream == -1 {
 		// TODO: handle cassandra event frames, we shouldnt get any currently
 		framer := newFramer(c.compressor, c.version, c.session.types)
-		if err := framer.readFrame(r, &head); err != nil {
+		if err := framer.readFrame(c.r, &head); err != nil {
 			return err
 		}
 		go c.session.handleEvent(framer)
@@ -736,7 +715,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 		// reserved stream that we dont use, probably due to a protocol error
 		// or a bug in Cassandra, this should be an error, parse it and return.
 		framer := newFramer(c.compressor, c.version, c.session.types)
-		if err := framer.readFrame(r, &head); err != nil {
+		if err := framer.readFrame(c.r, &head); err != nil {
 			return err
 		}
 
@@ -760,14 +739,14 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	c.mu.Unlock()
 	if call == nil || !ok {
 		c.logger.Warning("Received response for stream which has no handler.", NewLogFieldString("header", head.String()))
-		return c.discardFrame(r, head)
+		return c.discardFrame(c.r, head)
 	} else if head.stream != call.streamID {
 		panic(fmt.Sprintf("call has incorrect streamID: got %d expected %d", call.streamID, head.stream))
 	}
 
 	framer := newFramer(c.compressor, c.version, c.session.types)
 
-	err = framer.readFrame(r, &head)
+	err = framer.readFrame(c.r, &head)
 	if err != nil {
 		// only net errors should cause the connection to be closed. Though
 		// cassandra returning corrupt frames will be returned here as well.
@@ -804,103 +783,15 @@ func (c *Conn) releaseStream(call *callReq) {
 	}
 }
 
-func (c *Conn) recvSegment(ctx context.Context) error {
-	var (
-		frame           []byte
-		isSelfContained bool
-		err             error
-	)
-
-	// Read segment without timeout, as this is being run in a loop waiting for the next segment
-	readTimeout := c.r.GetTimeout()
-	if readTimeout > 0 {
-		c.r.SetTimeout(0)
+func (c *Conn) maybeSwitchToSegments(host *DialedHost) {
+	if c.version >= protoVersion5 {
+		c.logger.Debug("Switching to segments for connection", NewLogFieldStringer("write_timeout", c.session.cfg.WriteTimeout), NewLogFieldStringer("write_coalesce_wait_time", c.session.cfg.WriteCoalesceWaitTime))
+		// Use segments writer which basically batches multiple frames into a single segment before flushing them to the connection.
+		segmentWriter := newSegmentWriter(host.Conn, c.writeTimeout, c.session.cfg.WriteCoalesceWaitTime, c.ctx.Done(), c.compressor)
+		segmentReader := newSegmentReader(c.r, newSegmentCodec(c.compressor))
+		c.w = segmentWriter
+		c.r = segmentReader
 	}
-
-	// Read frame based on compression
-	if c.compressor != nil {
-		frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
-	} else {
-		frame, isSelfContained, err = readUncompressedSegment(c.r)
-	}
-
-	// Restore timeout for subsequent segment reads in multi-segment frames
-	if readTimeout > 0 {
-		c.r.SetTimeout(readTimeout)
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if isSelfContained {
-		return c.processAllFramesInSegment(ctx, bytes.NewReader(frame))
-	}
-
-	head, err := readHeader(bytes.NewReader(frame), c.headerBuf[:])
-	if err != nil {
-		return err
-	}
-
-	buf := bytes.NewBuffer(make([]byte, 0, head.length+frameHeadSize))
-	buf.Write(frame)
-
-	// Computing how many bytes of message left to read
-	bytesToRead := head.length - len(frame) + frameHeadSize
-
-	err = c.recvPartialFrames(buf, bytesToRead)
-	if err != nil {
-		return err
-	}
-
-	return c.processFrame(ctx, buf)
-}
-
-// recvPartialFrames reads proto v5 segments from Conn.r and writes decoded partial frames to dst.
-// It reads data until the bytesToRead is reached.
-// If Conn.compressor is not nil, it processes Compressed Format segments.
-func (c *Conn) recvPartialFrames(dst *bytes.Buffer, bytesToRead int) error {
-	var (
-		read            int
-		frame           []byte
-		isSelfContained bool
-		err             error
-	)
-
-	for read != bytesToRead {
-		// Read frame based on compression
-		if c.compressor != nil {
-			frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
-		} else {
-			frame, isSelfContained, err = readUncompressedSegment(c.r)
-		}
-		if err != nil {
-			return fmt.Errorf("gocql: failed to read non self-contained frame: %w", err)
-		}
-
-		if isSelfContained {
-			return fmt.Errorf("gocql: received self-contained segment, but expected not")
-		}
-
-		if totalLength := dst.Len() + len(frame); totalLength > dst.Cap() {
-			return fmt.Errorf("gocql: expected partial frame of length %d, got %d", dst.Cap(), totalLength)
-		}
-
-		// Write the frame to the destination writer
-		n, _ := dst.Write(frame)
-		read += n
-	}
-
-	return nil
-}
-
-func (c *Conn) processAllFramesInSegment(ctx context.Context, r *bytes.Reader) error {
-	var err error
-	for r.Len() > 0 && err == nil {
-		err = c.processFrame(ctx, r)
-	}
-
-	return err
 }
 
 // ConnReader is like net.Conn but also allows to set timeout duration.
@@ -916,6 +807,7 @@ type ConnReader interface {
 
 // connReader implements ConnReader.
 // It retries to read data up to 5 times or returns error.
+// TODO: refactor and narrow this down to just the read part, remove Write method
 type connReader struct {
 	conn    net.Conn
 	r       *bufio.Reader
@@ -1077,8 +969,6 @@ func newWriteCoalescer(conn deadlineWriter, writeTimeout, coalesceDuration time.
 type writeCoalescer struct {
 	c deadlineWriter
 
-	mu sync.Mutex
-
 	quit    <-chan struct{}
 	writeCh chan writeRequest
 
@@ -1232,11 +1122,11 @@ func (c *Conn) addCall(call *callReq) error {
 	return nil
 }
 
-func (c *Conn) exec(ctx context.Context, req frameBuilder, tracer Tracer) (*framer, error) {
-	return c.execInternal(ctx, req, tracer, true)
+func (c *Conn) execWithMetrics(ctx context.Context, req frameBuilder, tracer Tracer, bm *byteMetrics) (*framer, error) {
+	return c.execInternal(ctx, req, tracer, bm)
 }
 
-func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer, startupCompleted bool) (*framer, error) {
+func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer, bm *byteMetrics) (*framer, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -1297,12 +1187,9 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 	}
 
 	var n int
-
-	if c.version > protoVersion4 && startupCompleted {
-		err = framer.prepareModernLayout()
-	}
+	n, err = c.w.writeContext(ctx, framer.buf)
 	if err == nil {
-		n, err = c.w.writeContext(ctx, framer.buf)
+		bm.addTx(framer.uncompressedBodySize)
 	}
 	if err != nil {
 		// closeWithError will block waiting for this stream to either receive a response
@@ -1367,6 +1254,9 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 			}
 			return nil, resp.err
 		}
+		// Count the response only once this request has received it, so a
+		// response arriving after a timeout or cancellation is not counted.
+		bm.addRx(resp.framer.uncompressedBodySize)
 		// dont release the stream if detect a timeout as another request can reuse
 		// that stream and get a response for the old request, which we have no
 		// easy way of detecting.
@@ -1474,6 +1364,10 @@ type inflightPrepare struct {
 }
 
 func (c *Conn) prepareStatement(ctx context.Context, stmt string, tracer Tracer, keyspace string) (*preparedStatment, error) {
+	return c.prepareStatementWithMetrics(ctx, stmt, tracer, keyspace, nil)
+}
+
+func (c *Conn) prepareStatementWithMetrics(ctx context.Context, stmt string, tracer Tracer, keyspace string, bm *byteMetrics) (*preparedStatment, error) {
 	stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), keyspace, stmt)
 	flight, ok := c.session.stmtsLRU.execIfMissing(stmtCacheKey, func(lru *lru.Cache) *inflightPrepare {
 		flight := &inflightPrepare{
@@ -1494,10 +1388,10 @@ func (c *Conn) prepareStatement(ctx context.Context, stmt string, tracer Tracer,
 				prep.keyspace = keyspace
 			}
 
-			// we won the race to do the load, if our context is canceled we shouldnt
-			// stop the load as other callers are waiting for it but this caller should get
-			// their context cancelled error.
-			framer, err := c.exec(c.ctx, prep, tracer)
+			// Charge only the caller that initiated this prepare, not cache hits
+			// or callers waiting for the same inflight prepare. Keep c.ctx so a
+			// canceled caller does not cancel preparation for other callers.
+			framer, err := c.execWithMetrics(c.ctx, prep, tracer, bm)
 			if err != nil {
 				flight.err = err
 				c.session.stmtsLRU.remove(stmtCacheKey)
@@ -1570,6 +1464,10 @@ func marshalQueryValue(typ TypeInfo, value interface{}, dst *queryValues) error 
 }
 
 func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
+	return c.executeQueryWithMetrics(ctx, q, nil)
+}
+
+func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm *byteMetrics) *Iter {
 	qryOpts := q.qryOpts
 	params := queryParams{
 		consistency: q.GetConsistency(),
@@ -1607,7 +1505,7 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 	if !qryOpts.skipPrepare && shouldPrepare(qryOpts.stmt) {
 		// Prepare all DML queries. Other queries can not be prepared.
 		var err error
-		info, err = c.prepareStatement(ctx, qryOpts.stmt, qryOpts.trace, usedKeyspace)
+		info, err = c.prepareStatementWithMetrics(ctx, qryOpts.stmt, qryOpts.trace, usedKeyspace, bm)
 		if err != nil {
 			iter.err = err
 			return iter
@@ -1671,7 +1569,7 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 		}
 	}
 
-	framer, err := c.exec(ctx, frame, qryOpts.trace)
+	framer, err := c.execWithMetrics(ctx, frame, qryOpts.trace, bm)
 	if err != nil {
 		iter.err = err
 		return iter
@@ -1749,6 +1647,9 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 				q:   newQry,
 				pos: int((1 - qryOpts.prefetch) * float64(x.numRows)),
 			}
+			if newQry.conn != nil {
+				iter.next.bytes = bm
+			}
 
 			if iter.next.pos < 1 {
 				iter.next.pos = 1
@@ -1761,7 +1662,7 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 		return iter
 	case *schemaChangeKeyspace, *schemaChangeTable, *schemaChangeFunction, *schemaChangeAggregate, *schemaChangeType:
 		iter.framer = framer
-		if err := c.awaitSchemaAgreement(ctx); err != nil {
+		if err := c.awaitSchemaAgreementWithMetrics(ctx, c.session.cfg.MaxWaitSchemaAgreement, bm); err != nil {
 			// TODO: should have this behind a flag
 			c.logger.Warning("Error while awaiting for schema agreement after a schema change event.", NewLogFieldError("err", err))
 		}
@@ -1772,7 +1673,7 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 	case *RequestErrUnprepared:
 		stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, qryOpts.stmt)
 		c.session.stmtsLRU.evictPreparedID(stmtCacheKey, x.StatementId)
-		return c.executeQuery(ctx, q)
+		return c.executeQueryWithMetrics(ctx, q, bm)
 	case error:
 		iter.err = x
 		iter.framer = framer
@@ -1809,7 +1710,7 @@ func (c *Conn) UseKeyspace(keyspace string) error {
 	q := &writeQueryFrame{statement: `USE "` + keyspace + `"`}
 	q.params.consistency = c.session.cons
 
-	framer, err := c.exec(c.ctx, q, nil)
+	framer, err := c.execInternal(c.ctx, q, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -1833,6 +1734,10 @@ func (c *Conn) UseKeyspace(keyspace string) error {
 }
 
 func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
+	return c.executeBatchWithMetrics(ctx, b, nil)
+}
+
+func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm *byteMetrics) *Iter {
 	iter := newIter(b.metrics, b.Keyspace(), b.routingInfo, nil)
 	n := len(b.batchOpts.entries)
 	req := &writeBatchFrame{
@@ -1868,7 +1773,7 @@ func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
 		batchStmt := &req.statements[i]
 
 		if len(entry.Args) > 0 || entry.binding != nil {
-			info, err := c.prepareStatement(ctx, entry.Stmt, b.batchOpts.trace, usedKeyspace)
+			info, err := c.prepareStatementWithMetrics(ctx, entry.Stmt, b.batchOpts.trace, usedKeyspace, bm)
 			if err != nil {
 				iter.err = err
 				return iter
@@ -1920,7 +1825,7 @@ func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
 		}
 	}
 
-	framer, err := c.exec(ctx, req, b.batchOpts.trace)
+	framer, err := c.execWithMetrics(ctx, req, b.batchOpts.trace, bm)
 	if err != nil {
 		iter.err = err
 		return iter
@@ -1946,7 +1851,7 @@ func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
 			key := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, stmt)
 			c.session.stmtsLRU.evictPreparedID(key, x.StatementId)
 		}
-		return c.executeBatch(ctx, b)
+		return c.executeBatchWithMetrics(ctx, b, bm)
 	case *resultRowsFrame:
 		iter.meta = x.meta
 		iter.framer = framer
@@ -1964,15 +1869,23 @@ func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
 }
 
 func (c *Conn) query(ctx context.Context, statement string, values ...interface{}) (iter *Iter) {
+	return c.queryWithMetrics(ctx, nil, statement, values...)
+}
+
+func (c *Conn) queryWithMetrics(ctx context.Context, bm *byteMetrics, statement string, values ...interface{}) (iter *Iter) {
 	q := c.session.Query(statement, values...).Consistency(One).Trace(nil)
 	q.skipPrepare = true
 	q.disableSkipMetadata = true
 
 	// we want to keep the query on this connection
-	return q.iterInternal(c, ctx)
+	return q.iterInternal(c, ctx, bm)
 }
 
 func (c *Conn) querySystemPeers(ctx context.Context, version cassVersion) *Iter {
+	return c.querySystemPeersWithMetrics(ctx, version, nil)
+}
+
+func (c *Conn) querySystemPeersWithMetrics(ctx context.Context, version cassVersion, bm *byteMetrics) *Iter {
 	const (
 		peerSchema    = "SELECT * FROM system.peers"
 		peerV2Schemas = "SELECT * FROM system.peers_v2"
@@ -1984,7 +1897,7 @@ func (c *Conn) querySystemPeers(ctx context.Context, version cassVersion) *Iter 
 
 	if version.AtLeast(4, 0, 0) && isSchemaV2 {
 		// Try "system.peers_v2" and fallback to "system.peers" if it's not found
-		iter := c.query(ctx, peerV2Schemas)
+		iter := c.queryWithMetrics(ctx, bm, peerV2Schemas)
 
 		err := iter.checkErrAndNotFound()
 		if err != nil {
@@ -1993,14 +1906,14 @@ func (c *Conn) querySystemPeers(ctx context.Context, version cassVersion) *Iter 
 				c.mu.Lock()
 				c.isSchemaV2 = false
 				c.mu.Unlock()
-				return c.query(ctx, peerSchema)
+				return c.queryWithMetrics(ctx, bm, peerSchema)
 			} else {
 				return iter
 			}
 		}
 		return iter
 	} else {
-		return c.query(ctx, peerSchema)
+		return c.queryWithMetrics(ctx, bm, peerSchema)
 	}
 }
 
@@ -2013,6 +1926,10 @@ func (c *Conn) awaitSchemaAgreement(ctx context.Context) (err error) {
 }
 
 func (c *Conn) awaitSchemaAgreementWithTimeout(ctx context.Context, timeout time.Duration) (err error) {
+	return c.awaitSchemaAgreementWithMetrics(ctx, timeout, nil)
+}
+
+func (c *Conn) awaitSchemaAgreementWithMetrics(ctx context.Context, timeout time.Duration, bm *byteMetrics) (err error) {
 	const localSchemas = "SELECT schema_version FROM system.local WHERE key='local'"
 
 	var versions map[string]struct{}
@@ -2022,7 +1939,7 @@ func (c *Conn) awaitSchemaAgreementWithTimeout(ctx context.Context, timeout time
 	endDeadline := time.Now().Add(timeout)
 
 	for time.Now().Before(endDeadline) {
-		iter := c.querySystemPeers(ctx, c.host.version)
+		iter := c.querySystemPeersWithMetrics(ctx, c.host.version, bm)
 
 		versions = make(map[string]struct{})
 
@@ -2049,7 +1966,7 @@ func (c *Conn) awaitSchemaAgreementWithTimeout(ctx context.Context, timeout time
 			goto cont
 		}
 
-		iter = c.query(ctx, localSchemas)
+		iter = c.queryWithMetrics(ctx, bm, localSchemas)
 		for iter.Scan(&schemaVersion) {
 			versions[schemaVersion] = struct{}{}
 			schemaVersion = ""
@@ -2084,6 +2001,448 @@ func (c *Conn) awaitSchemaAgreementWithTimeout(ctx context.Context, timeout time
 	return fmt.Errorf("gocql: cluster schema versions not consistent: %+v", schemas)
 }
 
+// segmentWriter allows batching multiple frames into a single segment before flushing them to the connection.
+// Implementation based on similar logic in DataStax lib on which Java driver relies:
+// https://github.com/datastax/native-protocol/blob/6b9bfb05c3fb1e29e74eec288dd54bd78232c2b7/src/main/java/com/datastax/oss/protocol/internal/SegmentBuilder.java#L74
+type segmentWriter struct {
+	w            deadlineWriter
+	writeTimeout time.Duration
+	quit         <-chan struct{}
+
+	// Channel for writing requests to the segment writer.
+	writeCh chan writeRequest
+
+	// Holds write requests for the current segment.
+	writeRequests []writeRequest
+	// Total length of all frames in the current segment.
+	// Used to track if the current segment can fit a new frame.
+	totalFramesLength int
+
+	segmentCodec segmentCodec
+
+	// Reusable scratch for the common single-segment flush path (flushCurrentSegment).
+	// frames holds the per-request payload slices handed to the codec, and encodeBuf holds
+	// the encoded segment. encodeBuf is safe to reuse because the segment is written
+	// synchronously to the connection before the next encode. Neither is used by the writev
+	// big-frame path, which needs multiple live segment buffers at once.
+	frames    [][]byte
+	encodeBuf []byte
+}
+
+func newSegmentWriter(w deadlineWriter, writeTimeout, writeInterval time.Duration, quit <-chan struct{}, compressor Compressor) *segmentWriter {
+	sw := &segmentWriter{
+		w:            w,
+		writeTimeout: writeTimeout,
+		quit:         quit,
+		writeCh:      make(chan writeRequest),
+		segmentCodec: newSegmentCodec(compressor),
+	}
+
+	go sw.runFlusher(writeInterval)
+
+	return sw
+}
+
+func (sw *segmentWriter) writeContext(ctx context.Context, frame []byte) (int, error) {
+	resultChan := make(chan writeResult, 1)
+	req := writeRequest{
+		resultChan: resultChan,
+		data:       frame,
+	}
+
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-sw.quit:
+		return 0, ErrConnectionClosed
+	case sw.writeCh <- req:
+		// Enqueued for writing
+	}
+
+	result := <-resultChan
+	return result.n, result.err
+}
+
+func (sw *segmentWriter) runFlusher(interval time.Duration) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	if !timer.Stop() {
+		<-timer.C
+	}
+
+	// Indicates whether the flush timer is running
+	running := false
+
+	// stopTimer stops the flush timer and drains a pending tick if there is one
+	stopTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		running = false
+	}
+
+	for {
+		select {
+		case <-sw.quit:
+			// Returning io.EOF as writeCoalescer does.
+			sw.failPending(io.EOF)
+			sw.reset()
+			return
+		case req := <-sw.writeCh:
+			frame := req.data
+			if len(frame) > maxSegmentPayloadSize {
+				// Frame is too big to fit into a single segment, so we need to flush the current segment and start a new one.
+				// If the current segment is not empty, we need to flush it first.
+				if running {
+					// Stop timer here as we are about to flush current segment
+					stopTimer()
+					sw.flushCurrentSegment()
+					sw.reset()
+				}
+				sw.flushBigFrameImmediately(req)
+			} else if sw.fitsSegment(frame) {
+				sw.appendWriteRequest(req)
+				if !running {
+					running = true
+					timer.Reset(interval)
+				}
+			} else {
+				// Frame doesn't fit into current segment,
+				// so we need to flush the current one and start a new one.
+				// Stopping timer as we are about to flush current segment.
+				stopTimer()
+				sw.flushCurrentSegment()
+				// Starting new segment
+				sw.reset()
+				sw.appendWriteRequest(req)
+				running = true
+				timer.Reset(interval)
+			}
+		case <-timer.C:
+			running = false
+			sw.flushCurrentSegment()
+			sw.reset()
+		}
+	}
+}
+
+func (sw *segmentWriter) appendWriteRequest(req writeRequest) {
+	sw.writeRequests = append(sw.writeRequests, req)
+	sw.totalFramesLength += len(req.data)
+}
+
+func (sw *segmentWriter) fitsSegment(frame []byte) bool {
+	return sw.totalFramesLength+len(frame) <= maxSegmentPayloadSize
+}
+
+// failPending reports err to every buffered write request so their callers,
+// which are blocked on the result channel, are unblocked.
+func (sw *segmentWriter) failPending(err error) {
+	for _, req := range sw.writeRequests {
+		req.resultChan <- writeResult{
+			n:   0,
+			err: err,
+		}
+	}
+}
+
+// Flushes the current segment and writes the results to the result listeners.
+// Should be called before resetting the segment writer.
+func (sw *segmentWriter) flushCurrentSegment() {
+	sw.frames = sw.frames[:0]
+	for _, req := range sw.writeRequests {
+		sw.frames = append(sw.frames, req.data)
+	}
+
+	err := sw.encodeAndWrite(sw.frames, true)
+	if err != nil {
+		sw.failPending(fmt.Errorf("error occurred while flushing current segment: %w", err))
+		return
+	}
+
+	for _, req := range sw.writeRequests {
+		req.resultChan <- writeResult{
+			n:   len(req.data),
+			err: nil,
+		}
+	}
+}
+
+// reset resets the segment writer to its initial state.
+func (sw *segmentWriter) reset() {
+	sw.writeRequests = nil
+	sw.totalFramesLength = 0
+}
+
+// Encodes a big frame which size is larger than maxSegmentPayloadSize
+// into multiple non self-contained segments and flushes them immediately
+func (sw *segmentWriter) flushBigFrameImmediately(req writeRequest) {
+	// Calculate the number of segment the frame will be split into
+	segmentsCount := 0
+	frame := req.data
+	frameLength := len(frame)
+	exactFit := frameLength%maxSegmentPayloadSize == 0
+	if exactFit {
+		segmentsCount = frameLength / maxSegmentPayloadSize
+	} else {
+		// An extra segment for the remainder of the frame
+		segmentsCount = frameLength/maxSegmentPayloadSize + 1
+	}
+
+	var flushErr error
+
+	// Reusable slice of frame payloads passed to the codec on flush.
+	// Reused across calls to encodeAndWrite to avoid per-segment allocation of the slice.
+	frameHolder := [][]byte{nil}
+	// Holds the segments to be written
+	segments := make(net.Buffers, segmentsCount)
+
+	for i := 0; i < segmentsCount; i++ {
+		// Calculate the length of the current frame part which will be encoded into a segment
+		partialFrameLength := 0
+		if i < segmentsCount-1 || exactFit {
+			partialFrameLength = maxSegmentPayloadSize
+		} else {
+			partialFrameLength = frameLength % maxSegmentPayloadSize
+		}
+		// Reusing the same scratch buffer for the partial frame
+		frameHolder[0] = frame[:partialFrameLength]
+		segment, err := sw.segmentCodec.encode(frameHolder, false)
+		if err != nil {
+			flushErr = err
+			break
+		}
+		frame = frame[partialFrameLength:]
+		segments[i] = segment
+	}
+
+	if flushErr == nil {
+		sw.w.SetWriteDeadline(time.Now().Add(sw.writeTimeout))
+		_, flushErr = segments.WriteTo(sw.w)
+	}
+
+	// Write length of the frame to the result channel
+	written := len(req.data)
+	if flushErr != nil {
+		written = 0
+	}
+
+	req.resultChan <- writeResult{
+		n:   written,
+		err: flushErr,
+	}
+}
+
+// Encodes the given frames into a single segment and writes it to the underlying connection.
+// Reuses sw.encodeBuf for the segment buffer: the segment is written synchronously below, so
+// the buffer is free to be reused on the next call.
+func (sw *segmentWriter) encodeAndWrite(frames [][]byte, isSelfContained bool) error {
+	segmentBuf, err := sw.segmentCodec.encodeInto(sw.encodeBuf, frames, isSelfContained)
+	if err != nil {
+		return err
+	}
+	// Retain the (possibly grown) buffer for reuse on the next flush.
+	sw.encodeBuf = segmentBuf
+	sw.w.SetWriteDeadline(time.Now().Add(sw.writeTimeout))
+	_, err = sw.w.Write(segmentBuf)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// segmentReader allows reading segments from the underlying connection.
+// Implements ConnReader interface.
+type segmentReader struct {
+	r ConnReader
+
+	segmentCodec segmentCodec
+
+	// Reusable buffer for decoded frames
+	// This buffer might have multiple frames inside if self-contained segment is decoded
+	readBufferDecoded bytes.Reader
+	// Reusable buffer for reading frame header
+	frameHeaderBuf [frameHeadSize]byte
+
+	// read socket timeout applied to the underlying reader on a segment body call.
+	// readSegmentHeader ignores the timeout while waiting for a segment to arrive (while reading header).
+	// Once there is a segment body in flight, the timeout is applied to the segment body read.
+	// If segment is non self-contained, the timeout will be applied to the entire frame read.
+	timeout time.Duration
+}
+
+func newSegmentReader(r ConnReader, segmentCodec segmentCodec) *segmentReader {
+	return &segmentReader{
+		r:            r,
+		segmentCodec: segmentCodec,
+		timeout:      r.GetTimeout(),
+	}
+}
+
+func (sr *segmentReader) Write(b []byte) (n int, err error) {
+	return sr.r.Write(b)
+}
+
+func (sr *segmentReader) Close() error {
+	return sr.r.Close()
+}
+
+func (sr *segmentReader) LocalAddr() net.Addr {
+	return sr.r.LocalAddr()
+}
+
+func (sr *segmentReader) RemoteAddr() net.Addr {
+	return sr.r.RemoteAddr()
+}
+
+func (sr *segmentReader) SetDeadline(t time.Time) error {
+	return sr.r.SetDeadline(t)
+}
+
+func (sr *segmentReader) SetReadDeadline(t time.Time) error {
+	return sr.r.SetReadDeadline(t)
+}
+
+func (sr *segmentReader) SetWriteDeadline(t time.Time) error {
+	return sr.r.SetWriteDeadline(t)
+}
+
+func (sr *segmentReader) SetTimeout(timeout time.Duration) {
+	sr.timeout = timeout
+	sr.r.SetTimeout(timeout)
+}
+
+func (sr *segmentReader) GetTimeout() time.Duration {
+	return sr.timeout
+}
+
+func (sr *segmentReader) Read(p []byte) (n int, err error) {
+	// If we don't have a read buffer, or it's empty, read the first segment.
+	// If we have read all the frames from the current segment, read the next segment.
+	// If segment is non self-contained, it will read all segments and read buffer will hold the full frame.
+	if sr.readBufferDecoded.Len() == 0 {
+		err = sr.readSegment()
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	return sr.readBufferDecoded.Read(p)
+}
+
+func (sr *segmentReader) readSegment() error {
+	header, err := sr.readSegmentHeader()
+	if err != nil {
+		return err
+	}
+
+	// The payload is already in flight at this point, so it is read under the configured
+	// read timeout applied by the underlying reader
+	payload, err := sr.segmentCodec.decodeSegmentPayload(sr.r, header)
+	if err != nil {
+		return err
+	}
+
+	if header.isSelfContained {
+		// Reset the buffer to the new segment
+		// It might contain multiple frames so Read should be called multiple times to read all of them
+		sr.readBufferDecoded.Reset(payload)
+		return nil
+	}
+
+	payload, err = sr.readNonSelfContainedSegment(payload)
+	if err != nil {
+		return err
+	}
+
+	// Contains a single frame so we can read it all at once
+	sr.readBufferDecoded.Reset(payload)
+	return nil
+}
+
+// readSegmentHeader reads the header of the next segment with the read timeout suppressed.
+// The recv loop parks here for as long as the connection is idle, so a deadline would tear
+// down healthy connections.
+func (sr *segmentReader) readSegmentHeader() (segmentHeader, error) {
+	if sr.timeout > 0 {
+		sr.r.SetTimeout(0)
+		defer sr.r.SetTimeout(sr.timeout)
+
+		if err := sr.r.SetReadDeadline(time.Time{}); err != nil {
+			return segmentHeader{}, err
+		}
+	}
+
+	return sr.segmentCodec.decodeSegmentHeader(sr.r)
+}
+
+// Non self-contained segment contains only part of a bigger frame that is split into multiple segments.
+// Calling it results in a full frame being read into a single buffer.
+func (sr *segmentReader) readNonSelfContainedSegment(payload []byte) ([]byte, error) {
+	frameHeader, err := readHeader(bytes.NewBuffer(payload), sr.frameHeaderBuf[:])
+	if err != nil {
+		return nil, err
+	}
+
+	// Frame body length is limited to maxFrameSize
+	if frameHeader.length < 0 || frameHeader.length > maxFrameSize {
+		return nil, fmt.Errorf("gocql: expected frame length to be between 1 and %d, got %d", maxFrameSize, frameHeader.length)
+	}
+
+	// Allocate a buffer to read the rest of the segment into
+	buf := bytes.NewBuffer(make([]byte, 0, frameHeader.length+frameHeadSize))
+	buf.Write(payload)
+
+	// Computing how many bytes of message left to read
+	// len(payload) is the length of the first frame we already read
+	bytesToRead := frameHeader.length - len(payload) + frameHeadSize
+	err = sr.readPartialFrames(buf, bytesToRead)
+	if err != nil {
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
+}
+
+// Reads parts of a bigger frame that is split into multiple segments into a single buffer.
+// bytesToRead is the number of bytes left to read from the frame.
+// Called by readNonSelfContainedSegment.
+func (sr *segmentReader) readPartialFrames(dstBuf *bytes.Buffer, bytesToRead int) error {
+	for bytesToRead > 0 {
+		// Unlike readSegment, the header is read under the read timeout as well: the rest of
+		// the frame is already being sent, so there is nothing to wait for indefinitely here.
+		header, err := sr.segmentCodec.decodeSegmentHeader(sr.r)
+		if err != nil {
+			return err
+		}
+		// Expected to receive only non self-contained segments
+		if header.isSelfContained {
+			return errUnexpectedSelfContainedSegment
+		}
+
+		frame, err := sr.segmentCodec.decodeSegmentPayload(sr.r, header)
+		if err != nil {
+			return err
+		}
+		if totalLength := dstBuf.Len() + len(frame); totalLength > dstBuf.Cap() {
+			return fmt.Errorf("gocql: expected partial frame of length %d, got %d", dstBuf.Cap(), totalLength)
+		}
+		n, _ := dstBuf.Write(frame)
+		bytesToRead -= n
+	}
+
+	if bytesToRead < 0 {
+		// This should never happen actually
+		return fmt.Errorf("gocql: driver encountered unexpected state while reading partial frames of the segment, read more bytes than expected: %d; please report this bug to gocql maintainers", bytesToRead)
+	}
+
+	return nil
+}
+
 var (
 	ErrTimeoutNoResponse = errors.New("gocql: no response received from cassandra within timeout period")
 	ErrConnectionClosed  = errors.New("gocql: connection closed waiting for response")
@@ -2094,4 +2453,6 @@ var (
 
 	// Deprecated: Never returned by the driver
 	ErrQueryArgLength = errors.New("gocql: query argument length mismatch")
+
+	errUnexpectedSelfContainedSegment = errors.New("gocql: segment reader received unexpected self-contained segment")
 )
